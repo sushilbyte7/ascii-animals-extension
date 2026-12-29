@@ -36,3 +36,195 @@
 if (/Chrome\//.test(navigator.userAgent)) {
   document.documentElement.classList.add("liquid");
 }
+
+// Update notifier: checks GitHub Releases (at most every 12 hours) and shows a
+// small pill when a newer version is out. Clicking the pill opens a What's New
+// card with the release notes and a download button. Extension pages only —
+// the web demo is always current, so it never checks.
+(function () {
+  if (typeof chrome === "undefined" || !chrome.runtime || !chrome.runtime.id) return;
+
+  var REPO = "sushilbyte7/ascii-animals-extension";
+  var STORE_KEY = "asciiAnimals.updateCheck";
+  var CHECK_EVERY_MS = 12 * 60 * 60 * 1000;
+  var RETRY_AFTER_FAIL_MS = 60 * 60 * 1000;
+  var currentVersion = chrome.runtime.getManifest().version;
+
+  function readCache() {
+    try { return JSON.parse(localStorage.getItem(STORE_KEY) || "{}"); }
+    catch (e) { return {}; }
+  }
+  function writeCache(cache) {
+    try { localStorage.setItem(STORE_KEY, JSON.stringify(cache)); } catch (e) {}
+  }
+  function isNewer(latest, current) {
+    var a = String(latest).replace(/^v/i, "").split(".").map(Number);
+    var b = String(current).split(".").map(Number);
+    for (var i = 0; i < Math.max(a.length, b.length); i++) {
+      if ((a[i] || 0) !== (b[i] || 0)) return (a[i] || 0) > (b[i] || 0);
+    }
+    return false;
+  }
+  // Release notes are markdown; flatten to clean plain-text lines.
+  function notesToLines(markdown) {
+    return String(markdown || "")
+      .split(/\r?\n/)
+      .map(function (line) {
+        return line
+          .replace(/^#{1,6}\s*/, "")
+          .replace(/^\s*[-*+]\s+/, "• ")
+          .replace(/\*\*([^*]+)\*\*/g, "$1")
+          .replace(/`([^`]+)`/g, "$1")
+          .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+          .trim();
+      })
+      .filter(Boolean);
+  }
+
+  function injectStyles() {
+    if (document.getElementById("aa-update-style")) return;
+    var style = document.createElement("style");
+    style.id = "aa-update-style";
+    style.textContent = [
+      ".aa-update-pill{position:fixed;left:18px;bottom:18px;z-index:9999;display:flex;align-items:center;gap:10px;padding:10px 14px;border-radius:999px;background:rgba(18,20,28,.82);border:1px solid rgba(255,255,255,.14);color:#f2f3f7;font:500 13px/1.3 Geist,system-ui,sans-serif;cursor:pointer;backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);box-shadow:0 10px 30px rgba(0,0,0,.35);animation:aa-update-in .45s cubic-bezier(.2,.9,.25,1.2)}",
+      ".aa-update-pill:hover{border-color:rgba(255,255,255,.3)}",
+      ".aa-update-dot{width:8px;height:8px;border-radius:50%;background:#7dd87d;flex:none}",
+      ".aa-update-close{border:0;background:none;color:rgba(255,255,255,.55);font-size:15px;line-height:1;padding:2px;cursor:pointer}",
+      ".aa-update-close:hover{color:#fff}",
+      "@keyframes aa-update-in{from{opacity:0;transform:translateY(14px)}to{opacity:1;transform:none}}",
+      ".aa-update-overlay{position:fixed;inset:0;z-index:10000;display:flex;align-items:center;justify-content:center;background:rgba(4,5,9,.55);backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px);animation:aa-update-fade .25s ease}",
+      "@keyframes aa-update-fade{from{opacity:0}to{opacity:1}}",
+      ".aa-update-card{width:min(420px,calc(100vw - 40px));max-height:min(70vh,560px);overflow:auto;border-radius:20px;background:rgba(20,22,31,.92);border:1px solid rgba(255,255,255,.13);color:#f2f3f7;padding:24px;font-family:Geist,system-ui,sans-serif;box-shadow:0 24px 60px rgba(0,0,0,.5);animation:aa-update-in .35s cubic-bezier(.2,.9,.25,1.15)}",
+      ".aa-update-card h2{margin:0 0 4px;font-size:19px;font-weight:600}",
+      ".aa-update-sub{margin:0 0 16px;color:rgba(255,255,255,.55);font-size:13px}",
+      ".aa-update-notes{margin:0 0 20px;padding:0;list-style:none;font-size:14px;line-height:1.55;color:rgba(255,255,255,.88)}",
+      ".aa-update-notes li{margin:0 0 8px}",
+      ".aa-update-actions{display:flex;gap:10px}",
+      ".aa-update-btn{flex:1;padding:11px 14px;border-radius:12px;border:1px solid rgba(255,255,255,.16);background:rgba(255,255,255,.06);color:#f2f3f7;font:500 14px Geist,system-ui,sans-serif;cursor:pointer}",
+      ".aa-update-btn:hover{background:rgba(255,255,255,.12)}",
+      ".aa-update-btn-primary{background:#f2f3f7;color:#10121a;border-color:#f2f3f7}",
+      ".aa-update-btn-primary:hover{background:#fff}"
+    ].join("\n");
+    document.head.appendChild(style);
+  }
+
+  function showWhatsNew(cache) {
+    injectStyles();
+    var overlay = document.createElement("div");
+    overlay.className = "aa-update-overlay";
+
+    var card = document.createElement("div");
+    card.className = "aa-update-card";
+    card.setAttribute("role", "dialog");
+    card.setAttribute("aria-label", "What's new");
+
+    var title = document.createElement("h2");
+    title.textContent = "What's new in v" + cache.latestVersion;
+    var sub = document.createElement("p");
+    sub.className = "aa-update-sub";
+    sub.textContent = "You have v" + currentVersion + " installed.";
+    card.append(title, sub);
+
+    var lines = notesToLines(cache.notes);
+    if (!lines.length) lines = ["A new version is ready to download."];
+    var list = document.createElement("ul");
+    list.className = "aa-update-notes";
+    lines.forEach(function (line) {
+      var li = document.createElement("li");
+      li.textContent = line;
+      list.appendChild(li);
+    });
+    card.appendChild(list);
+
+    var actions = document.createElement("div");
+    actions.className = "aa-update-actions";
+    var later = document.createElement("button");
+    later.className = "aa-update-btn";
+    later.textContent = "Later";
+    var download = document.createElement("button");
+    download.className = "aa-update-btn aa-update-btn-primary";
+    download.textContent = "Download update";
+    actions.append(later, download);
+    card.appendChild(actions);
+
+    function close() { overlay.remove(); document.removeEventListener("keydown", onKey); }
+    function onKey(e) { if (e.key === "Escape") close(); }
+    later.addEventListener("click", close);
+    download.addEventListener("click", function () {
+      window.open(cache.url, "_blank");
+      close();
+    });
+    overlay.addEventListener("click", function (e) { if (e.target === overlay) close(); });
+    document.addEventListener("keydown", onKey);
+
+    overlay.appendChild(card);
+    document.body.appendChild(overlay);
+  }
+
+  function showPill(cache) {
+    if (document.querySelector(".aa-update-pill")) return;
+    injectStyles();
+    var pill = document.createElement("div");
+    pill.className = "aa-update-pill";
+    pill.setAttribute("role", "button");
+    pill.title = "See what's new";
+
+    var dot = document.createElement("span");
+    dot.className = "aa-update-dot";
+    var label = document.createElement("span");
+    label.textContent = "Update available — v" + cache.latestVersion;
+    var close = document.createElement("button");
+    close.className = "aa-update-close";
+    close.textContent = "×";
+    close.title = "Dismiss";
+    pill.append(dot, label, close);
+
+    pill.addEventListener("click", function () { showWhatsNew(cache); });
+    close.addEventListener("click", function (e) {
+      e.stopPropagation();
+      var fresh = readCache();
+      fresh.dismissedVersion = cache.latestVersion;
+      writeCache(fresh);
+      pill.remove();
+    });
+    document.body.appendChild(pill);
+  }
+
+  function maybeShow(cache) {
+    if (cache.latestVersion && isNewer(cache.latestVersion, currentVersion) &&
+        cache.dismissedVersion !== cache.latestVersion) {
+      showPill(cache);
+    }
+  }
+
+  function checkForUpdate() {
+    var cache = readCache();
+    maybeShow(cache);
+    if (Date.now() - (cache.checkedAt || 0) < CHECK_EVERY_MS) return;
+    // No custom headers: keeps this a simple CORS request (no preflight).
+    fetch("https://api.github.com/repos/" + REPO + "/releases/latest")
+      .then(function (res) { if (!res.ok) throw new Error(res.status); return res.json(); })
+      .then(function (release) {
+        var fresh = readCache();
+        fresh.checkedAt = Date.now();
+        fresh.latestVersion = String(release.tag_name || "").replace(/^v/i, "");
+        fresh.notes = release.body || "";
+        fresh.url = release.html_url ||
+          "https://github.com/" + REPO + "/releases/latest";
+        writeCache(fresh);
+        maybeShow(fresh);
+      })
+      .catch(function () {
+        // Offline or rate-limited: stay quiet, retry in an hour.
+        var fresh = readCache();
+        fresh.checkedAt = Date.now() - CHECK_EVERY_MS + RETRY_AFTER_FAIL_MS;
+        writeCache(fresh);
+      });
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", checkForUpdate);
+  } else {
+    checkForUpdate();
+  }
+})();
